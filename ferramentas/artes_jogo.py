@@ -1,0 +1,495 @@
+"""Copia para o site (jogo/artes/) as artes que as cartas usam.
+
+Pega as artes prontas (N.jpeg, NNN-apelido.jpeg, carta-*.jpeg e lugar-*.jpeg) de uma pasta, por padrão acervo/artes e suas subpastas geral/, fantasia/... (fora do Git),
+reduz para 760 px de largura (nítida no celular, que tem tela de alta densidade) e grava em jogo/artes/ só as que aparecem em jogo/cartas.js.
+Também escreve jogo/artes/lista.js, a lista que o jogo usa para saber quais artes existem.
+Cenários do tabuleiro: campo-<código>.jpeg (campo-mesa, campo-mesa-dia, campo-academia...) vão para jogo/campos/
+com 900 px de largura, e a lista deles para jogo/campos/lista.js. Versões largas (16:9) para o computador:
+largo-<código>.png vão para jogo/campos/pc/ com até 1920 px. O código é o da carta de Lugar em cartas.js.
+Rode de novo sempre que fizer artes novas ou mudar as cartas, e aumente o ?v=N em jogo/index.html.
+
+Uso:  python -I ferramentas/artes_jogo.py [pasta-das-artes]
+      python -I ferramentas/artes_jogo.py --golpes   (só os objetos dos golpes, rápido)
+      python -I ferramentas/artes_jogo.py --so=cabeca   (só as cartas com "cabeca" no nome do arquivo, rápido; o resto fica como está)
+"""
+import hashlib
+import json
+import subprocess
+import re
+import sys
+from pathlib import Path
+
+from PIL import Image, ImageFilter
+
+RAIZ = Path(__file__).resolve().parent.parent
+PASTAS = [a for a in sys.argv[1:] if not a.startswith('--')]
+SO = next((a[5:] for a in sys.argv[1:] if a.startswith('--so=')), '')
+ORIGEM = Path(PASTAS[0]) if PASTAS else RAIZ / 'acervo' / 'artes'
+DESTINO = RAIZ / 'jogo' / 'artes'
+NOME = re.compile(r'^(\d{1,3}(-[a-z0-9-]+)?|(?:carta|lugar)-[a-z0-9-]+)\.(jpe?g|png|webp)$', re.I)
+
+
+def chave(stem):
+    """Mesmo jeito do jogo: minúsculas e sem zeros à esquerda nos números puros."""
+    s = stem.lower()
+    return str(int(s)) if s.isdigit() else s
+
+
+def usadas():
+    js = ''.join((RAIZ / 'jogo' / f).read_text(encoding='utf-8') for f in ('cartas.js', 'cartas-historia.js', 'cartas-historia-espaco.js', 'cartas-mesa.js') if (RAIZ / 'jogo' / f).exists())
+    nomes = set()
+    for campo in re.findall(r"foto(?:B|H)?: (\[[^\]]*\]|'[^']*')", js):
+        nomes.update(chave(n) for n in re.findall(r"'([^']+)'", campo))
+    return nomes
+
+
+def versao(*pastas):
+    """Muda só quando alguma imagem da pasta muda: o celular não baixa tudo de novo a cada versão do jogo."""
+    h = hashlib.sha1()
+    for pasta in pastas:
+        for f in sorted(pasta.glob('*.jpg')):
+            h.update(f.name.encode() + f.read_bytes())
+    return h.hexdigest()[:8]
+
+
+def arquivos():
+    """As artes ficam em subpastas: acervo/artes/geral, acervo/artes/fantasia... (descartadas fica de fora)."""
+    return sorted((f for f in ORIGEM.rglob('*') if f.is_file() and 'descartadas' not in f.parts), key=lambda f: f.name)
+
+
+LARGURA = 760  # a carta ampliada tem até 320 px na tela; celular tem 2 a 3 pixels por ponto
+MINI = 280  # carta na mesa (mão até ~90 px): reduzida aqui com LANCZOS, não serrilha como a grande encolhida pelo celular
+
+
+TELA = 1296  # v171: arte de quem ocupa a tela inteira (chefes e Sincros): do original, em jogo/artes/grande/
+
+
+def chefes():
+    """As artes de quem entra em tela cheia: quem tem chefe: 1 nos golpes, e todas as Sincros e Fusões da mesa."""
+    js = '\n'.join(f.read_text(encoding='utf-8') for f in sorted((RAIZ / 'jogo').glob('*.js')))
+    ids = set(re.findall(r'(\w+): \{[^{}\n]*chefe: 1', js)) | set(re.findall(r'^\s*(sinc\w+): \{', js, re.M))
+    nomes = set()
+    for i in ids:
+        for m in re.finditer(r'\b' + i + r'(?::|\W[^\n]{0,40}?) ?\{[^\n]*', js):
+            nomes.update(chave(n) for n in re.findall(r"foto: \[?'([^']+)'", m.group(0)))
+    return nomes
+
+
+def temas():
+    """v171: os temas novos (jogo/cartas-temas.js) montam o nome da arte no código; quem responde é o node: [todas, as de tela cheia]."""
+    js = ("globalThis.window=globalThis;for(const f of ['cartas','cartas-historia','cartas-historia-espaco','cartas-temas'])require('./jogo/'+f+'.js');"
+          "const m=c=>MUNDOS_PC[c.mundo],T=[...Object.values(CARTAS),...Object.values(FICHAS),...Object.values(SINCROS)].filter(m).map(c=>c.foto);"
+          "console.log(JSON.stringify([T,Object.keys(GOLPES_TEMAS).filter(i=>GOLPES_TEMAS[i].chefe).map(i=>(CARTAS[i]||SINCROS[i]).foto)]))")
+    t, g = json.loads(subprocess.run(['node', '-e', js], cwd=RAIZ, capture_output=True, text=True, encoding='utf-8', check=True).stdout)
+    return set(t), set(g)
+
+
+def main():
+    DESTINO.mkdir(parents=True, exist_ok=True)
+    querem = usadas()
+    t, g = temas()
+    querem |= {n for n in t if not SO or SO in n}
+    grandes = chefes() | g | {n for n in querem if n.startswith(('carta-sincro-', 'carta-fusao-'))}
+    feitas = []
+    for arq in arquivos():
+        if not arq.is_file() or not NOME.match(arq.name) or chave(arq.stem) not in querem:
+            continue
+        if SO and SO not in arq.stem:
+            continue
+        img = Image.open(arq).convert('RGB')
+        if img.width > LARGURA:
+            img = img.resize((LARGURA, round(img.height * LARGURA / img.width)), Image.LANCZOS)
+        img.save(DESTINO / (chave(arq.stem) + '.jpg'), quality=84, optimize=True, progressive=True)
+        (DESTINO / 'mini').mkdir(exist_ok=True)
+        img.resize((MINI, round(img.height * MINI / img.width)), Image.LANCZOS).save(
+            DESTINO / 'mini' / (chave(arq.stem) + '.jpg'), quality=82, optimize=True)
+        if chave(arq.stem) in grandes:
+            orig = Image.open(arq).convert('RGB')
+            g = orig.resize((TELA, round(orig.height * TELA / orig.width)), Image.LANCZOS)
+            if orig.width < TELA:  # aumentada: um realce leve devolve o contorno
+                g = g.filter(ImageFilter.UnsharpMask(1.6, 55, 2))
+            (DESTINO / 'grande').mkdir(exist_ok=True)
+            g.save(DESTINO / 'grande' / (chave(arq.stem) + '.webp'), quality=86, method=6)
+        feitas.append(chave(arq.stem))
+    if SO:
+        print('copiadas:', ', '.join(feitas) or 'nenhuma')
+        feitas = [f.stem for f in DESTINO.glob('*.jpg')]
+    for velho in [*DESTINO.glob('*.jpg'), *DESTINO.glob('mini/*.jpg')]:
+        if velho.stem not in feitas:
+            velho.unlink()
+    feitas.sort()
+    (DESTINO / 'lista.js').write_text(
+        '/* Gerado por ferramentas/artes_jogo.py: artes que existem em jogo/artes/. */\n'
+        'window.ARTES_SITE = ' + json.dumps(feitas) + ';\n'
+        'window.ARTES_GRANDES = ' + json.dumps(sorted(f.stem for f in (DESTINO / 'grande').glob('*.webp'))) + ';\n'
+        'window.ARTES_V = ' + json.dumps(versao(DESTINO)) + ';\n', encoding='utf-8')
+    total = sum(f.stat().st_size for f in DESTINO.glob('*.jpg'))
+    faltam = sorted(querem - set(feitas))
+    print(f'{len(feitas)} artes em {DESTINO} ({total / 1e6:.1f} MB)')
+    print('Ainda sem arte:', ', '.join(faltam) or 'nenhuma')
+
+
+CAMPOS = RAIZ / 'jogo' / 'campos'
+NOME_CAMPO = re.compile(r'^campo-([a-zA-Z0-9-]+)\.(jpe?g|png|webp)$', re.I)
+NOME_LARGO = re.compile(r'^largo-([a-zA-Z0-9-]+)\.(jpe?g|png|webp)$', re.I)
+NOME_REACAO = re.compile(r'^reacao-([a-z]+-[a-z]+)\.(jpe?g|png|webp)$', re.I)
+
+
+def tres_rostos(img, i):
+    """Quadrado de uma das três colunas: começa um pouco acima da cabeça e fica centrado na pessoa."""
+    import numpy as np
+    w, h = img.size
+    col = w // 3
+    a = np.asarray(img).astype(int)[:, i * col:(i + 1) * col]
+    fora = np.abs(a - np.asarray(img).astype(int)[4:12, 4:12].mean((0, 1))).sum(2) > 60
+    linhas = np.where(fora.mean(1) > .04)[0]
+    topo = int(linhas[0]) if len(linhas) else 0
+    lado = min(col, h)
+    return lado, i * col + (col - lado) // 2, max(0, min(h - lado, topo - round(lado * .06)))
+
+
+def campos():
+    """Cenários do tabuleiro: só acrescenta ou troca (nunca apaga os que já estão no site)."""
+    CAMPOS.mkdir(parents=True, exist_ok=True)
+    for arq in arquivos():
+        m = NOME_CAMPO.match(arq.name)
+        if not arq.is_file() or not m:
+            continue
+        img = Image.open(arq).convert('RGB')
+        if img.width > 900:
+            img = img.resize((900, round(img.height * 900 / img.width)), Image.LANCZOS)
+        img.save(CAMPOS / (m.group(1) + '.jpg'), quality=78, optimize=True, progressive=True)
+    # versões largas (16:9) para o computador: largo-<código>.png vão para jogo/campos/pc/
+    PC = CAMPOS / 'pc'
+    PC.mkdir(exist_ok=True)
+    for arq in arquivos():
+        m = NOME_LARGO.match(arq.name)
+        if not arq.is_file() or not m:
+            continue
+        alvo = PC / (m.group(1) + '.jpg')
+        if alvo.exists() and alvo.stat().st_mtime >= arq.stat().st_mtime:
+            continue
+        img = Image.open(arq).convert('RGB')
+        if img.width > 1920:
+            img = img.resize((1920, round(img.height * 1920 / img.width)), Image.LANCZOS)
+        img.save(alvo, quality=93, optimize=True, progressive=True, subsampling=0)
+    # rostos de reação do duelo (computador): reacao-<quem>-<jeito>.png vão para jogo/reacoes/ em 420 px
+    RE = RAIZ / 'jogo' / 'reacoes'
+    RE.mkdir(exist_ok=True)
+    for arq in arquivos():
+        m = NOME_REACAO.match(arq.name)
+        if not arq.is_file() or not m:
+            continue
+        alvo = RE / (m.group(1) + '.jpg')
+        if alvo.exists() and alvo.stat().st_mtime >= arq.stat().st_mtime:
+            continue
+        img = Image.open(arq).convert('RGB')
+        w, h = img.size
+        lado = min(w, h)  # quadrado no meio (algumas vêm 16:9)
+        img = img.crop(((w - lado) // 2, (h - lado) // 2, (w + lado) // 2, (h + lado) // 2)).resize((420, 420), Image.LANCZOS)
+        img.save(alvo, quality=82, optimize=True, progressive=True)
+    # v168: rostos3-<quem>.png traz dor, vitória e susto lado a lado, com roupa normal (mesa de 3 e 4 no computador)
+    for arq in arquivos():
+        m = re.match(r'rostos3-([a-z]+)\.(png|jpe?g|webp)$', arq.name)
+        if not arq.is_file() or not m:
+            continue
+        for i, jeito in enumerate(('dor', 'vitoria', 'susto')):
+            alvo = RE / f'casa-{m.group(1)}-{jeito}.jpg'
+            if alvo.exists() and alvo.stat().st_mtime >= arq.stat().st_mtime:
+                continue
+            img = Image.open(arq).convert('RGB')
+            w, h = img.size
+            lado, x, y = tres_rostos(img, i)
+            if alvo.stem == 'casa-milena-vitoria':  # o cotovelo da coluna ao lado entrava na borda
+                lado, x = lado - 15, x + 15
+            img.crop((x, y, x + lado, y + lado)).resize((420, 420), Image.LANCZOS).save(alvo, quality=84, optimize=True, progressive=True)
+    # v126: Carlos e Virna de corpo inteiro (corpo-<quem>-<bem|mal>-<jeito>), gerados em fundo verde: tira o verde
+    import numpy as np
+    for arq in arquivos():
+        m = re.match(r'(corpo-(?:espaco-)?[a-z]+-(?:bem|mal)-[a-z]+)\.(png|jpe?g)$', arq.name)
+        if not arq.is_file() or not m:
+            continue
+        alvo = RE / (m.group(1) + '.webp')
+        if alvo.exists() and alvo.stat().st_mtime >= arq.stat().st_mtime:
+            continue
+        a = np.asarray(Image.open(arq).convert('RGB')).astype(np.float32)
+        r, g, b = a[..., 0], a[..., 1], a[..., 2]
+        verde = g - np.maximum(r, b)
+        alfa = np.clip(1 - (verde - 18) / 50, 0, 1)
+        g2 = np.where(alfa < 1, np.minimum(g, np.maximum(r, b) + 6), g)  # tira o verde que vaza nas bordas
+        rgba = np.dstack([r, g2, b, alfa * 255]).astype(np.uint8)
+        img = Image.fromarray(rgba, 'RGBA')
+        caixa = img.getchannel('A').point(lambda v: 255 if v > 40 else 0).getbbox()
+        if caixa:
+            img = img.crop(caixa)
+        if m.group(1) in OLHA_ESQUERDA:
+            img = img.transpose(Image.FLIP_LEFT_RIGHT)
+        img.thumbnail((1000, 1000), Image.LANCZOS)
+        img.save(alvo, 'WEBP', quality=86, method=6)
+    # v153: emblemas da posição no pouso (emblema-espadas, emblema-escudo), gerados em fundo verde: vão para jogo/ui/ sem o verde
+    UI = RAIZ / 'jogo' / 'ui'
+    for arq in arquivos():
+        m = re.match(r'(emblema-[a-z]+)\.(png|jpe?g)$', arq.name)
+        if not arq.is_file() or not m:
+            continue
+        alvo = UI / (m.group(1) + '.webp')
+        if alvo.exists() and alvo.stat().st_mtime >= arq.stat().st_mtime:
+            continue
+        a = np.asarray(Image.open(arq).convert('RGB')).astype(np.float32)
+        r, g, b = a[..., 0], a[..., 1], a[..., 2]
+        verde = g - np.maximum(r, b)
+        alfa = np.clip(1 - (verde - 18) / 50, 0, 1)
+        g2 = np.where(alfa < 1, np.minimum(g, np.maximum(r, b) + 6), g)
+        img = Image.fromarray(np.dstack([r, g2, b, alfa * 255]).astype(np.uint8), 'RGBA')
+        caixa = img.getchannel('A').point(lambda v: 255 if v > 40 else 0).getbbox()
+        if caixa:
+            img = img.crop(caixa)
+        img.thumbnail((512, 512), Image.LANCZOS)
+        img.save(alvo, 'WEBP', quality=88, method=6)
+    # v126: cenas da história (cena-<capítulo>-<c|v>, 16:9) para a abertura do capítulo e o meio do duelo
+    CENAS = DESTINO.parent / 'cenas'
+    CENAS.mkdir(exist_ok=True)
+    for arq in arquivos():
+        m = re.match(r'(cena-[A-Za-z0-9-]+)\.(png|jpe?g)$', arq.name)
+        if not arq.is_file() or not m:
+            continue
+        alvo = CENAS / (m.group(1) + '.jpg')
+        if alvo.exists() and alvo.stat().st_mtime >= arq.stat().st_mtime:
+            continue
+        img = Image.open(arq).convert('RGB')
+        img.thumbnail((1600, 1600), Image.LANCZOS)
+        img.save(alvo, quality=93, optimize=True, progressive=True, subsampling=0)
+    # v153: vídeos das cenas (acervo/videos/cena-<capítulo>-<c|v>.mp4, do Gemini, 720p), pequenos na página do capítulo.
+    # Os ruins ficam em acervo/videos/descartados/. Sem som e recomprimidos com o ffmpeg para ficarem leves no site.
+    import shutil, subprocess
+    VID = RAIZ / 'acervo' / 'videos'
+    ff = shutil.which('ffmpeg')
+    for arq in sorted(VID.glob('cena-*.mp4')) if VID.exists() else []:
+        alvo = CENAS / arq.name
+        if alvo.exists() and alvo.stat().st_mtime >= arq.stat().st_mtime:
+            continue
+        if not ff:
+            print('Sem ffmpeg: o vídeo', arq.name, 'não foi copiado')
+            continue
+        subprocess.run([ff, '-y', '-loglevel', 'error', '-i', str(arq), '-an', '-c:v', 'libx264', '-crf', '24', '-preset', 'slow',
+                        '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(alvo)], check=True)
+    (CENAS / 'lista.js').write_text('/* Gerado por ferramentas/artes_jogo.py: cenas da história em jogo/cenas/. */\n'
+        'window.CENAS = ' + json.dumps(sorted(f.stem for f in CENAS.glob('cena-*.jpg'))) + ';\n'
+        'window.CENAS_VIDEO = ' + json.dumps(sorted(f.stem for f in CENAS.glob('cena-*.mp4'))) + ';\n'
+        'window.CENAS_V = ' + json.dumps(versao(CENAS)) + ';\n', encoding='utf-8')
+    # miniaturas para escolher o tabuleiro no menu (leves, para não baixar os cenários inteiros)
+    (CAMPOS / 'mini').mkdir(exist_ok=True)
+    for f in CAMPOS.glob('*.jpg'):
+        mini = CAMPOS / 'mini' / f.name
+        if not mini.exists() or mini.stat().st_mtime < f.stat().st_mtime:
+            im = Image.open(f)
+            im.resize((150, round(im.height * 150 / im.width)), Image.LANCZOS).save(mini, quality=72, optimize=True)
+    feitos = sorted(f.stem for f in CAMPOS.glob('*.jpg'))
+    (CAMPOS / 'lista.js').write_text(
+        '/* Gerado por ferramentas/artes_jogo.py: cenários do tabuleiro em jogo/campos/. */\n'
+        'window.CAMPOS_SITE = ' + json.dumps(feitos) + ';\n'
+        'window.CAMPOS_V = ' + json.dumps(versao(CAMPOS, PC)) + ';\n'
+        'window.CAMPOS_PC = ' + json.dumps(sorted(f.stem for f in PC.glob('*.jpg'))) + ';\n'
+        'window.REACOES = ' + json.dumps(sorted(f.stem for f in RE.glob('*.jpg'))) + ';\n'
+        'window.CORPOS = ' + json.dumps(sorted(f.stem for f in RE.glob('corpo-*.webp'))) + ';\n'
+        'window.ROSTOS = ' + json.dumps(sorted(f.stem[6:] for f in RE.glob('rosto-*.webp'))) + ';\n'
+        'window.BUSTOS = ' + json.dumps(sorted(f.stem for f in RE.glob('busto-*.webp'))) + ';\n', encoding='utf-8')
+    print(f'{len(feitos)} cenários em {CAMPOS}:', ', '.join(feitos))
+
+
+# v161: rostos em traje para o painel do Modo História (o retrato muda de expressão no duelo). Saem das poses de corpo
+# inteiro (jogo/reacoes/corpo-*.webp) e, para a expressão calma do lado do bem, das artes das cartas dos chefes.
+# Cada linha: arquivo de saída -> (origem, x do rosto, y do rosto, lado do quadrado)
+# estas duas poses vieram olhando para a direita; o jogo conta com todas olhando para a esquerda e espelha quem precisa
+OLHA_ESQUERDA = {'corpo-espaco-virna-bem-ataque', 'corpo-espaco-virna-mal-ataque'}
+ROSTOS = {
+    'carlos-bem-calma': ('carta-historia-carlos-guardiao', 432, 268, 400),
+    'carlos-bem-ataque': ('corpo-carlos-bem-ataque', 318, 178, 245),
+    'carlos-bem-dor': ('corpo-carlos-bem-dor', 225, 122, 270),
+    'carlos-bem-susto': ('corpo-carlos-bem-susto', 368, 200, 250),
+    'carlos-bem-vitoria': ('corpo-carlos-bem-vitoria', 250, 180, 232),
+    'carlos-mal-calma': ('corpo-carlos-mal-ataque', 382, 104, 245),
+    'carlos-mal-ataque': ('corpo-carlos-mal-ataque', 382, 104, 245),
+    'carlos-mal-dor': ('corpo-carlos-mal-dor', 256, 168, 245),
+    'carlos-mal-susto': ('corpo-carlos-mal-susto', 362, 172, 245),
+    'carlos-mal-vitoria': ('corpo-carlos-mal-vitoria', 300, 272, 215),
+    'virna-bem-calma': ('carta-historia-virna-santuario', 468, 258, 390),
+    'virna-bem-ataque': ('corpo-virna-bem-ataque', 335, 108, 260),
+    'virna-bem-dor': ('corpo-virna-bem-dor', 245, 112, 272),
+    'virna-bem-susto': ('corpo-virna-bem-susto', 350, 142, 272),
+    'virna-bem-vitoria': ('corpo-virna-bem-vitoria', 308, 178, 268),
+    'virna-mal-calma': ('corpo-virna-mal-ataque', 362, 118, 268),
+    'virna-mal-ataque': ('corpo-virna-mal-ataque', 362, 118, 268),
+    'virna-mal-dor': ('corpo-virna-mal-dor', 268, 118, 275),
+    'virna-mal-susto': ('corpo-virna-mal-susto', 335, 126, 272),
+    'virna-mal-vitoria': ('corpo-virna-mal-vitoria', 285, 150, 272),
+    # campanha do espaço: medidos na arte do Gemini inteira (756 x 1344), não na recortada
+    'espaco-carlos-bem-calma': ('ficha-espaco-carlos', 432, 152, 236),
+    'espaco-carlos-bem-ataque': ('corpo-espaco-carlos-bem-ataque', 444, 296, 250),
+    'espaco-carlos-bem-dor': ('corpo-espaco-carlos-bem-dor', 305, 262, 260),
+    'espaco-carlos-bem-susto': ('corpo-espaco-carlos-bem-susto', 405, 292, 250),
+    'espaco-carlos-bem-vitoria': ('corpo-espaco-carlos-bem-vitoria', 408, 262, 250),
+    'espaco-carlos-mal-calma': ('carta-espaco-carlos-fornalha', 443, 248, 330),
+    'espaco-carlos-mal-ataque': ('corpo-espaco-carlos-mal-ataque', 447, 262, 250),
+    'espaco-carlos-mal-dor': ('corpo-espaco-carlos-mal-dor', 460, 268, 250),
+    'espaco-carlos-mal-susto': ('corpo-espaco-carlos-mal-susto', 345, 298, 250),
+    'espaco-carlos-mal-vitoria': ('corpo-espaco-carlos-mal-vitoria', 402, 330, 250),
+    'espaco-virna-bem-calma': ('ficha-espaco-virna', 432, 164, 236),
+    'espaco-virna-bem-ataque': ('corpo-espaco-virna-bem-ataque', 385, 290, 265),
+    'espaco-virna-bem-dor': ('corpo-espaco-virna-bem-dor', 455, 320, 265),
+    'espaco-virna-bem-susto': ('corpo-espaco-virna-bem-susto', 388, 292, 265),
+    'espaco-virna-bem-vitoria': ('corpo-espaco-virna-bem-vitoria', 410, 272, 265),
+    'espaco-virna-mal-calma': ('carta-espaco-virna-zero', 466, 185, 300),
+    'espaco-virna-mal-ataque': ('corpo-espaco-virna-mal-ataque', 400, 225, 280),
+    'espaco-virna-mal-dor': ('corpo-espaco-virna-mal-dor', 490, 345, 265),
+    'espaco-virna-mal-susto': ('corpo-espaco-virna-mal-susto', 408, 325, 280),
+    'espaco-virna-mal-vitoria': ('corpo-espaco-virna-mal-vitoria', 385, 220, 280),
+}
+
+
+def sem_cinza(img):
+    """Tira o fundo cinza liso das fichas: só o que está ligado às bordas da imagem."""
+    import numpy as np
+    from PIL import ImageDraw, ImageFilter
+    img = img.convert('RGB')
+    g = img.copy()
+    for p in ((0, 0), (g.width - 1, 0), (0, g.height - 1), (g.width - 1, g.height - 1)):
+        ImageDraw.floodfill(g, p, (255, 0, 255), thresh=46)
+    fora = (np.asarray(g) == (255, 0, 255)).all(-1)
+    al = Image.fromarray((~fora * 255).astype(np.uint8)).filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(.8))
+    img.putalpha(al)
+    return img
+
+
+def rostos():
+    import numpy as np
+    RE = RAIZ / 'jogo' / 'reacoes'
+    L = 184
+    for nome, (origem, x, y, lado) in ROSTOS.items():
+        f = RE / (origem + '.webp')
+        inteira = origem.startswith(('corpo-espaco-', 'ficha-'))
+        if inteira or not f.exists():
+            f = next((a for a in arquivos() if a.stem == origem), None)
+        if not f:
+            print('Rosto sem origem:', nome, origem)
+            continue
+        img = sem_cinza(Image.open(f)) if origem.startswith('ficha-') else sem_fundo(Image.open(f)) if inteira else Image.open(f).convert('RGBA')
+        m = lado // 2
+        # fundo do retrato: azul-noite no bem, vinho escuro no mal, mais claro atrás da cabeça
+        c1, c2 = ((74, 104, 156), (18, 26, 46)) if '-bem-' in nome else ((122, 48, 84), (26, 14, 30))
+        yy, xx = np.mgrid[0:L, 0:L]
+        t = np.clip(np.hypot(xx - L / 2, yy - L * .42) / (L * .72), 0, 1)[..., None]
+        fundo = Image.fromarray((np.array(c1) * (1 - t) + np.array(c2) * t).astype(np.uint8), 'RGB')
+        corte = img.crop((x - m, y - m, x + m, y + m)).resize((L, L), Image.LANCZOS)
+        fundo.paste(corte, (0, 0), corte)
+        fundo.save(RE / f'rosto-{nome}.webp', 'WEBP', quality=88, method=6)
+    print(len(list(RE.glob('rosto-*.webp'))), 'rostos em', RE)
+
+
+# v160: objetos dos golpes especiais do Modo História (jogo/golpes-historia.js). As folhas golpes-*.png têm quatro objetos
+# numa grade 2x2 (fundo verde), e golpe-<nome>.png tem um só; cada objeto vira jogo/golpes/<nome>.webp sem o fundo.
+FOLHAS = {
+    'golpes-armas': ['martelo', 'espada', 'flecha', 'escudo'],
+    'golpes-taverna': ['vassoura', 'alaude', 'caneca', 'travesseiro'],
+    'golpes-magia': ['grimorio', 'coroa', 'livro', 'cristal'],
+    'golpes-cobranca': ['boleto', 'saco', 'moeda', 'corrente'],
+    # campanha do espaço (PARTE 11 dos prompts)
+    'golpes-ar': ['controle', 'leque', 'casaco', 'pilha'],
+    'golpes-oficina': ['chave', 'halter', 'caixa', 'antena'],
+    'golpes-naves': ['navinha', 'caca', 'nave', 'foguete'],
+    'golpes-cantina': ['pudim', 'prato', 'xicara', 'frasco'],
+    'golpes-casco': ['meteoro', 'escotilha', 'bota', 'capacete'],
+    'golpes-painel': ['tela', 'botao', 'fivela', 'capsula'],
+}
+GIRA_COR = {'cristal': -85}  # o cristal é gerado azul (verde sumiria no fundo) e vira verde aqui
+
+
+def sem_fundo(img):
+    """Tira o fundo verde sem furar os verdes do desenho: só sai o que tem a cor do fundo e a borda encostada nele."""
+    import numpy as np
+    from PIL import ImageFilter
+    a = np.asarray(img.convert('RGB')).astype(np.float32)
+    h, w = a.shape[:2]
+    q = max(8, min(h, w) // 40)
+    cantos = np.concatenate([a[:q, :q].reshape(-1, 3), a[:q, -q:].reshape(-1, 3), a[-q:, :q].reshape(-1, 3), a[-q:, -q:].reshape(-1, 3)])
+    fundo = np.median(cantos, axis=0)
+    dist = np.sqrt(((a - fundo) ** 2).sum(-1))
+    e_fundo = Image.fromarray(((dist < 58) * 255).astype(np.uint8))
+    # tira pontos soltos do que se achou ser fundo e abre uma faixa de 5 px, onde a borda é suavizada
+    e_fundo = e_fundo.filter(ImageFilter.MedianFilter(5))
+    perto = np.asarray(e_fundo.filter(ImageFilter.MaxFilter(11))) > 0
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    verde = g - np.maximum(r, b)
+    alfa = np.where(perto, np.clip(1 - (verde - 14) / 46, 0, 1), 1)
+    alfa = np.where(np.asarray(e_fundo) > 0, 0, alfa)
+    g2 = np.where(perto, np.minimum(g, np.maximum(r, b) + 4), g)  # o verde que vaza na borda
+    return Image.fromarray(np.dstack([r, g2, b, alfa * 255]).astype(np.uint8), 'RGBA')
+
+
+def golpes():
+    import numpy as np
+    DEST = RAIZ / 'jogo' / 'golpes'
+    DEST.mkdir(exist_ok=True)
+
+    def grava(img, nome, arq):
+        caixa = img.getchannel('A').point(lambda v: 255 if v > 60 else 0).getbbox()
+        if not caixa:
+            return
+        img = img.crop(caixa)
+        if nome in GIRA_COR:
+            al = img.getchannel('A')
+            hsv = np.asarray(img.convert('RGB').convert('HSV')).copy()
+            hsv[..., 0] = (hsv[..., 0].astype(int) + round(GIRA_COR[nome] * 255 / 360)) % 256
+            img = Image.fromarray(hsv, 'HSV').convert('RGB').convert('RGBA')
+            img.putalpha(al)
+        img.thumbnail((680, 680), Image.LANCZOS)
+        img.save(DEST / (nome + '.webp'), 'WEBP', quality=88, method=6)
+        print('golpe', nome, img.size)
+
+    def vazio(soma):
+        """A linha mais vazia perto do meio, para separar os objetos."""
+        n = len(soma)
+        a, b = int(n * .34), int(n * .66)
+        faixa = np.convolve(soma, np.ones(9) / 9, 'same')[a:b]
+        bons = np.flatnonzero(faixa <= faixa.min() + 1e-6)
+        return a + int(bons[len(bons) // 2])
+
+    for arq in arquivos():
+        if arq.stem in FOLHAS:
+            nomes = FOLHAS[arq.stem]
+            if all((DEST / (n + '.webp')).exists() and (DEST / (n + '.webp')).stat().st_mtime >= arq.stat().st_mtime for n in nomes):
+                continue
+            img = sem_fundo(Image.open(arq))
+            al = np.asarray(img.getchannel('A')).astype(np.float32) / 255
+            y = vazio(al.sum(1))
+            x1, x2 = vazio(al[:y].sum(0)), vazio(al[y:].sum(0))
+            for n, c in zip(nomes, [(0, 0, x1, y), (x1, 0, img.width, y), (0, y, x2, img.height), (x2, y, img.width, img.height)]):
+                grava(img.crop(c), n, arq)
+        elif re.match(r'golpe-[a-z]+$', arq.stem):
+            n = arq.stem[6:]
+            if (DEST / (n + '.webp')).exists() and (DEST / (n + '.webp')).stat().st_mtime >= arq.stat().st_mtime:
+                continue
+            img = Image.open(arq)
+            grava(img if img.mode == 'RGBA' and img.getpixel((0, 0))[3] == 0 else sem_fundo(img), n, arq)  # v166: a que já vem recortada fica como está
+    prontos = sorted(f.stem for f in DEST.glob('*.webp'))
+    h = hashlib.sha1()
+    for n in prontos:
+        h.update(n.encode() + (DEST / (n + '.webp')).read_bytes())
+    (DEST / 'lista.js').write_text('/* Gerado por ferramentas/artes_jogo.py: objetos dos golpes que existem em jogo/golpes/. */\n'
+        'window.GOLPES_ART = ' + json.dumps(prontos) + ';\n'
+        'window.GOLPES_V = ' + json.dumps(h.hexdigest()[:8]) + ';\n', encoding='utf-8')
+    print(f'{len(prontos)} objetos de golpe:', ', '.join(prontos) or 'nenhum')
+
+
+if __name__ == '__main__':
+    if '--rostos' in sys.argv:
+        rostos()
+        sys.exit()
+    if SO:
+        main()
+        sys.exit()
+    if '--golpes' not in sys.argv:
+        main()
+        rostos()
+        campos()
+    golpes()

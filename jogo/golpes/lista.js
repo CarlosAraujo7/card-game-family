@@ -1,0 +1,3 @@
+/* Gerado por ferramentas/artes_jogo.py: objetos dos golpes que existem em jogo/golpes/. */
+window.GOLPES_ART = ["agua", "alaude", "antena", "boleto", "borboleta", "bota", "botao", "caca", "caixa", "caneca", "capacete", "capsula", "casaco", "chave", "cometa", "controle", "coroa", "corrente", "cristal", "escotilha", "escudo", "espada", "estacas", "estilhaco", "estouro", "estrela", "fivela", "flecha", "foguete", "frasco", "gata", "gatamae", "geada", "gema", "grimorio", "halter", "leque", "lhama", "lhamabranca", "livro", "martelo", "meteoro", "moeda", "nave", "navinha", "nevasca", "pilha", "prato", "pudim", "respingo", "rochedo", "saco", "tela", "travesseiro", "vassoura", "xicara"];
+window.GOLPES_V = "615d057b";
